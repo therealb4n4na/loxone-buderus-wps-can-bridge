@@ -809,6 +809,32 @@ def _slot_decimal(slot):
     return round(hour + (minute / 100.0), 2)
 
 
+# Freshness budgets: three 60-second polling periods, provisional and
+# deliberately conservative. Never let a healthy bus mask stale field data.
+UI_MAX_AGE_S = 180.0
+
+
+def _ui_fresh_age(age):
+    try:
+        return 0 <= float(age) <= UI_MAX_AGE_S
+    except (TypeError, ValueError):
+        return False
+
+
+def _ui_select(data, km200, can_key, km_key=None):
+    """Return (value, source code, age): 0=unavailable, 1=CAN, 2=KM200."""
+    meta = data.get("value_meta", {}).get(can_key, {})
+    value = data.get("values", {}).get(can_key)
+    if data.get("bridge_ok") and value is not None and _ui_fresh_age(meta.get("age_s")):
+        return value, 1, meta["age_s"]
+    if (km_key and km200 and _as_int(km200.get("bridge_ok")) == 1
+            and _as_int(km200.get("gateway_online")) == 1
+            and _ui_fresh_age(km200.get("age_s"))
+            and km200.get(km_key) is not None):
+        return km200[km_key], 2, km200["age_s"]
+    return None, 0, None
+
+
 def loxone_ui_snapshot(data=None):
     """Build the compact, presentation-ready numeric view used by Loxone."""
     if data is None:
@@ -820,7 +846,21 @@ def loxone_ui_snapshot(data=None):
     circ = circ_cache.get("result")
 
     wps_ok = bool(data.get("bridge_ok"))
-    km200_ok = bool(km200 and _as_int(km200.get("bridge_ok"), 0) == 1)
+    km200_ok = bool(km200 and _as_int(km200.get("bridge_ok"), 0) == 1
+                    and _as_int(km200.get("gateway_online"), 0) == 1
+                    and _ui_fresh_age(km200.get("age_s")))
+    pairs = {
+        "dhw_temp_c": ("dhw_temp_c", "dhw_actual_temp_c"),
+        "dhw_setpoint_c": ("dhw_setpoint_c", "dhw_set_temperature_c"),
+        "extra_dhw_stop_c": ("extra_dhw_stop_temp_c", "dhw_extra_stop_temp_c"),
+        "outdoor_temp_c": ("outdoor_temp_c", "outdoor_temp_c"),
+        "heating_setpoint_c": ("heating_setpoint_c", "hc1_supply_setpoint_c"),
+        "heating_curve_pct": ("heating_curve_pct", "hc1_curve_percent"),
+        "extra_dhw": ("extra_dhw_request", "dhw_extra_active"),
+    }
+    selected = {k: _ui_select(data, km200, *pair) for k, pair in pairs.items()}
+    def can_value(key):
+        return _ui_select(data, None, key)[0]
 
     # Interface: 0=alles OK, 1=KM200 gestoert, 2=WPS-CAN gestoert, 3=beide.
     if wps_ok and km200_ok:
@@ -832,18 +872,15 @@ def loxone_ui_snapshot(data=None):
     else:
         interface_code = 3
 
-    compressor = _as_int(values.get("compressor_on"), 0)
-    additional_heater = _as_int(values.get("additional_heater_on"), 0)
-    extra_dhw = _as_int(
-        km200.get("dhw_extra_active") if km200 else values.get("extra_dhw_request"),
-        0,
-    )
-    xdhw_request = _as_int(values.get("xdhw_weekprogram_request"), 0)
-    xdhw_failed = _as_int(values.get("xdhw_weekprogram_failed"), 0)
+    compressor = can_value("compressor_on")
+    additional_heater = can_value("additional_heater_on")
+    extra_dhw = selected["extra_dhw"][0]
+    xdhw_request = can_value("xdhw_weekprogram_request")
+    xdhw_failed = can_value("xdhw_weekprogram_failed")
 
     # Betrieb: 0=Bereit, 1=Verdichter, 2=Extra-WW, 3=Zusatzheizung,
     # 4=Verdichter+Zusatzheizung, 8=Daten nicht verfuegbar.
-    if not wps_ok:
+    if not wps_ok or None in (compressor, additional_heater, extra_dhw):
         operation_code = 8
     elif additional_heater and compressor:
         operation_code = 4
@@ -858,7 +895,7 @@ def loxone_ui_snapshot(data=None):
 
     # Warmwasser: 0=normal, 1=Extra-WW, 2=Desinfektion aktiv,
     # 3=Desinfektion fehlgeschlagen, 8=Daten unvollstaendig.
-    if not wps_ok or not km200_ok:
+    if not wps_ok or None in (xdhw_failed, xdhw_request, extra_dhw):
         dhw_code = 8
     elif xdhw_failed:
         dhw_code = 3
@@ -869,16 +906,16 @@ def loxone_ui_snapshot(data=None):
     else:
         dhw_code = 0
 
-    brine_in = values.get("brine_in_temp_c")
-    brine_out = values.get("brine_out_temp_c")
-    brine_delta = values.get("brine_delta_k")
-    brine_pump = _as_int(values.get("brine_pump_on"), 0)
-    if not wps_ok or None in (brine_in, brine_out, brine_delta):
+    brine_in = can_value("brine_in_temp_c")
+    brine_out = can_value("brine_out_temp_c")
+    brine_delta = can_value("brine_delta_k")
+    brine_pump = can_value("brine_pump_on")
+    if not wps_ok or None in (brine_in, brine_out, brine_delta, brine_pump):
         brine_code = 8
     else:
         brine_code = 1 if brine_pump else 0
 
-    heating_season = values.get("heating_season_active")
+    heating_season = can_value("heating_season_active")
     if not wps_ok or heating_season is None:
         heating_code = 8
     else:
@@ -910,7 +947,7 @@ def loxone_ui_snapshot(data=None):
     # Gesamtstatus: Schnittstellen/Fehler zuerst, dann aktive Betriebsarten.
     if not wps_ok:
         overall_code = 9
-    elif not km200_ok:
+    elif None in (compressor, additional_heater, extra_dhw, xdhw_request, xdhw_failed):
         overall_code = 8
     elif xdhw_failed:
         overall_code = 7
@@ -925,29 +962,31 @@ def loxone_ui_snapshot(data=None):
     else:
         overall_code = 0
 
-    # Semantisch benannte KM200-Werte haben fuer die UI Vorrang. Die vollen
-    # CAN-Roh-/Diagnosewerte bleiben unveraendert unter /loxone verfuegbar.
+    # CAN first; KM200 is an optional fresh per-field fallback. Preserve
+    # the existing numeric UI fields and expose source/age separately.
     return {
         "overall_code": overall_code,
         "operation_code": operation_code,
         "dhw_code": dhw_code,
-        "dhw_temp_c": km200.get("dhw_actual_temp_c") if km200 else values.get("dhw_temp_c"),
-        "dhw_setpoint_c": km200.get("dhw_set_temperature_c") if km200 else values.get("dhw_setpoint_c"),
-        "extra_dhw_stop_c": km200.get("dhw_extra_stop_temp_c") if km200 else values.get("extra_dhw_stop_temp_c"),
+        "dhw_temp_c": selected["dhw_temp_c"][0],
+        "dhw_setpoint_c": selected["dhw_setpoint_c"][0],
+        "extra_dhw_stop_c": selected["extra_dhw_stop_c"][0],
         "brine_code": brine_code,
         "brine_in_c": brine_in,
         "brine_out_c": brine_out,
         "brine_delta_k": brine_delta,
         "heating_code": heating_code,
-        "outdoor_temp_c": km200.get("outdoor_temp_c") if km200 else values.get("outdoor_temp_c"),
-        "heating_setpoint_c": km200.get("hc1_supply_setpoint_c") if km200 else values.get("heating_setpoint_c"),
-        "heating_curve_pct": km200.get("hc1_curve_percent") if km200 else None,
+        "outdoor_temp_c": selected["outdoor_temp_c"][0],
+        "heating_setpoint_c": selected["heating_setpoint_c"][0],
+        "heating_curve_pct": selected["heating_curve_pct"][0],
         "circulation_code": circulation_code,
         "circ1_start": _slot_decimal(first.get("start_raw")),
         "circ1_stop": _slot_decimal(first.get("stop_raw")),
         "circ2_start": _slot_decimal(second.get("start_raw")),
         "circ2_stop": _slot_decimal(second.get("stop_raw")),
         "interface_code": interface_code,
+        **{f"{k}_source_code": item[1] for k, item in selected.items()},
+        **{f"{k}_age_s": item[2] for k, item in selected.items()},
     }
 
 

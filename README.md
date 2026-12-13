@@ -158,7 +158,7 @@ By default the bridge looks for:
 http://<primary-local-ip>:8095/loxone
 ```
 
-Override this assumption with `WPS_KM200_URL`, or set `WPS_KM200_URL=` to disable KM200 enrichment entirely. If the KM200 endpoint is unavailable, the CAN bridge itself continues to run; UI fields that depend on KM200 are reported accordingly.
+Override this assumption with `WPS_KM200_URL`, or set `WPS_KM200_URL=` to disable KM200 enrichment entirely. If the KM200 endpoint is unavailable, the CAN bridge itself continues to run. Validated CAN values take precedence over KM200 values in the UI. KM200 is used only as a fresh per-field fallback, or for fields without a verified CAN mapping. The provisional freshness budget is 180 seconds (three 60-second CAN poll periods). The existing numeric UI keys remain available; the selected overlapping fields also provide `*_source_code` (0 = unavailable, 1 = CAN, 2 = KM200) and `*_age_s`. KM200 failure alone does not mark a healthy WPS as failed; the interface code still reports the gateway fault.
 
 The KM200 integration is optional and is not part of the CAN transport.
 
